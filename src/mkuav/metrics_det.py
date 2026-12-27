@@ -73,30 +73,40 @@ def iou_matrix(a, b) -> np.ndarray:
         return np.where(union > 0, inter / union, 0.0)
 
 
+def _sort_and_iou(preds, gts):
+    """Score-sorted order, sorted scores and the (len(preds), len(gts)) IoU matrix in that order."""
+    scores = np.array([p["score"] for p in preds], dtype=np.float64)
+    order = np.argsort(-scores, kind="mergesort")
+    ious = iou_matrix([preds[i]["bbox"] for i in order], [g["bbox"] for g in gts])
+    return scores[order], ious
+
+
+def _match_sorted(ious, iou_thr):
+    """Greedy matching on score-sorted rows of `ious`; returns tp flags in that order."""
+    n_pred, n_gt = ious.shape
+    tp = np.zeros(n_pred, dtype=bool)
+    taken = np.zeros(n_gt, dtype=bool)
+    floor = iou_thr - 1e-12
+    for i in range(n_pred):
+        row = np.where(taken, -np.inf, ious[i])
+        j = int(row.argmax()) if n_gt else -1
+        if j >= 0 and row[j] > floor:
+            taken[j] = True
+            tp[i] = True
+    return tp
+
+
 def match(preds, gts, iou_thr):
     """Greedy one-to-one matching of `preds` to `gts` for a single image and class.
 
     Predictions are visited in descending score; each takes the highest-IoU ground
     truth still free. Returns (tp_flags, scores, n_gt).
     """
-    scores = np.array([p["score"] for p in preds], dtype=np.float64)
-    order = np.argsort(-scores, kind="mergesort")
-    tp = np.zeros(len(preds), dtype=bool)
     n_gt = len(gts)
     if len(preds) == 0:
-        return tp, scores, n_gt
-    ious = iou_matrix([preds[i]["bbox"] for i in order], [g["bbox"] for g in gts])
-    taken = np.zeros(n_gt, dtype=bool)
-    for i in range(len(order)):
-        best_j, best_iou = -1, iou_thr - 1e-12
-        for j in range(n_gt):
-            if taken[j] or ious[i, j] <= best_iou:
-                continue
-            best_j, best_iou = j, ious[i, j]
-        if best_j >= 0:
-            taken[best_j] = True
-            tp[i] = True
-    return tp, scores[order], n_gt
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.float64), n_gt
+    scores, ious = _sort_and_iou(preds, gts)
+    return _match_sorted(ious, iou_thr), scores, n_gt
 
 
 def average_precision(tp, scores, n_gt) -> float:
@@ -111,9 +121,7 @@ def average_precision(tp, scores, n_gt) -> float:
     rc = tp_cum / n_gt
     pr = tp_cum / np.maximum(tp_cum + fp_cum, np.finfo(np.float64).eps)
     # precision envelope: running max from the right
-    for i in range(len(pr) - 1, 0, -1):
-        if pr[i] > pr[i - 1]:
-            pr[i - 1] = pr[i]
+    pr = np.maximum.accumulate(pr[::-1])[::-1]
     rec_thrs = np.linspace(0, 1, 101)
     idx = np.searchsorted(rc, rec_thrs, side="left")
     q = np.zeros(101, dtype=np.float64)
@@ -169,11 +177,9 @@ def evaluate(pred_by_image, gt_by_image, iou_thrs=DEFAULT_IOU_THRS, op_conf=0.25
             acc[name]["n_gt"] += len(g)
             if not p:
                 continue
-            sorted_scores = None
+            sorted_scores, ious = _sort_and_iou(p, g)
             for t, thr in enumerate(iou_thrs):
-                tp, sc, _ = match(p, g, float(thr))
-                acc[name]["tp"][t].append(tp)
-                sorted_scores = sc
+                acc[name]["tp"][t].append(_match_sorted(ious, float(thr)))
             acc[name]["scores"].append(sorted_scores)
 
     per_class = {}
